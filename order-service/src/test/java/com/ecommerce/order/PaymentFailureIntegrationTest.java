@@ -1,0 +1,101 @@
+package com.ecommerce.order;
+
+import java.math.BigDecimal;
+import java.util.List;
+import java.util.UUID;
+
+import com.ecommerce.common.constants.KafkaTopics;
+import com.ecommerce.common.events.EventType;
+import com.ecommerce.common.events.PaymentEvent;
+import com.ecommerce.order.dto.CreateOrderRequest;
+import com.ecommerce.order.dto.OrderItemRequest;
+import com.ecommerce.order.entity.OrderStatus;
+import com.ecommerce.order.repository.OrderRepository;
+import com.ecommerce.order.service.OrderApplicationService;
+import org.junit.jupiter.api.Test;
+import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.boot.test.context.SpringBootTest;
+import org.springframework.kafka.core.KafkaTemplate;
+import org.springframework.test.context.ActiveProfiles;
+import org.springframework.test.context.DynamicPropertyRegistry;
+import org.springframework.test.context.DynamicPropertySource;
+import org.testcontainers.containers.KafkaContainer;
+import org.testcontainers.containers.PostgreSQLContainer;
+import org.testcontainers.junit.jupiter.Container;
+import org.testcontainers.junit.jupiter.Testcontainers;
+import org.testcontainers.utility.DockerImageName;
+
+import static java.time.Instant.now;
+import static org.assertj.core.api.Assertions.assertThat;
+import static org.awaitility.Awaitility.await;
+
+@Testcontainers(disabledWithoutDocker = true)
+@SpringBootTest
+@ActiveProfiles("test")
+class PaymentFailureIntegrationTest {
+
+    @Container
+    static PostgreSQLContainer<?> postgres = new PostgreSQLContainer<>("postgres:16-alpine")
+            .withDatabaseName("orderdb")
+            .withUsername("ecommerce")
+            .withPassword("ecommerce");
+
+    @Container
+    static KafkaContainer kafka = new KafkaContainer(DockerImageName.parse("confluentinc/cp-kafka:7.6.1"));
+
+    @DynamicPropertySource
+    static void properties(DynamicPropertyRegistry registry) {
+        registry.add("spring.datasource.url", postgres::getJdbcUrl);
+        registry.add("spring.datasource.username", postgres::getUsername);
+        registry.add("spring.datasource.password", postgres::getPassword);
+        registry.add("spring.jpa.hibernate.ddl-auto", () -> "create-drop");
+        registry.add("spring.kafka.bootstrap-servers", kafka::getBootstrapServers);
+        registry.add("eureka.client.enabled", () -> false);
+    }
+
+    @Autowired
+    private OrderApplicationService orderApplicationService;
+
+    @Autowired
+    private KafkaTemplate<String, Object> kafkaTemplate;
+
+    @Autowired
+    private OrderRepository orderRepository;
+
+    @Test
+    void paymentFailureCancelsOrder() {
+        var userId = UUID.randomUUID();
+        var productId = UUID.randomUUID();
+        var order = orderApplicationService.create(
+                userId,
+                new CreateOrderRequest(List.of(new OrderItemRequest(productId, 1, BigDecimal.TEN)))
+        );
+
+        assertThat(order.status()).isEqualTo(OrderStatus.PENDING);
+
+        // Simulate payment failure
+        var paymentEvent = new PaymentEvent(
+                UUID.randomUUID(),
+                EventType.PAYMENT_FAILED,
+                now(),
+                order.id(),
+                UUID.randomUUID(),
+                userId,
+                BigDecimal.TEN,
+                "FAILED",
+                "Insufficient funds"
+        );
+
+        kafkaTemplate.send(KafkaTopics.PAYMENT_EVENTS, paymentEvent);
+
+        // Wait for compensation
+        await().atMost(java.time.Duration.ofSeconds(10)).until(() -> {
+            var updatedOrder = orderRepository.findById(order.id()).orElseThrow();
+            return updatedOrder.getStatus() == OrderStatus.CANCELLED;
+        });
+
+        var cancelledOrder = orderRepository.findById(order.id()).orElseThrow();
+        assertThat(cancelledOrder.getStatus()).isEqualTo(OrderStatus.CANCELLED);
+        // Assert no inventory was decremented - since inventory service not running, no decrement
+    }
+}
